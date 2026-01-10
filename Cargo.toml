@@ -1,0 +1,30 @@
+[package]
+name = "niim-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust library for NIIMBOT label printers"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "time", "sync", "io-util"] }
+tokio-serial = "5"
+btleplug = "0.11"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+uuid = "1"
+futures = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[example]]
+name = "niim-cli"
+path = "examples/cli.rs"
+
+[features]
+default = ["serial", "bluetooth"]
+serial = []
+bluetooth = []
