@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use niim_rs::{
-    BluetoothTransport, LabelType, PrintImage, PrintOptions, Printer, PrinterModel,
-    SerialTransport, mm_to_pixels_for_model,
+    mm_to_pixels_for_model, BluetoothTransport, LabelType, PrintImage, PrintOptions, Printer,
+    PrinterModel, SerialTransport,
 };
 use tracing::{info, warn};
 
@@ -59,7 +59,7 @@ enum Commands {
         model: String,
 
         /// Label width in mm
-        #[arg(short = 'W', long, default_value = "40")]
+        #[arg(short = 'W', long, default_value = "50")]
         width: f32,
 
         /// Label height in mm
@@ -67,7 +67,7 @@ enum Commands {
         height: f32,
 
         /// Test pattern: checkerboard, border, gradient, cross
-        #[arg(long, default_value = "checkerboard")]
+        #[arg(long, default_value = "border")]
         pattern: String,
     },
 }
@@ -146,10 +146,10 @@ fn create_cross(width: u16, height: u16) -> PrintImage {
     let center_y = height / 2;
 
     PrintImage::from_fn(width, height, |x, y| {
-        let in_horizontal = y >= center_y.saturating_sub(line_width / 2)
-            && y < center_y + line_width / 2;
-        let in_vertical = x >= center_x.saturating_sub(line_width / 2)
-            && x < center_x + line_width / 2;
+        let in_horizontal =
+            y >= center_y.saturating_sub(line_width / 2) && y < center_y + line_width / 2;
+        let in_vertical =
+            x >= center_x.saturating_sub(line_width / 2) && x < center_x + line_width / 2;
 
         let border = x < 2 || x >= width - 2 || y < 2 || y >= height - 2;
 
@@ -230,6 +230,8 @@ async fn test_print(
 ) -> niim_rs::Result<()> {
     let mut printer = connect_printer(port, bluetooth).await?;
 
+    let _ = printer.get_printer_info().await?;
+
     let model = parse_model(&model);
     let label_type = parse_label_type(&label_type);
 
@@ -237,7 +239,10 @@ async fn test_print(
     let height = mm_to_pixels_for_model(height_mm, model);
 
     println!("Creating test pattern '{}'...", pattern);
-    println!("  Size: {}x{} pixels ({:.1}x{:.1} mm)", width, height, width_mm, height_mm);
+    println!(
+        "  Size: {}x{} pixels ({:.1}x{:.1} mm)",
+        width, height, width_mm, height_mm
+    );
     println!("  Density: {}", density);
     println!("  Label type: {:?}", label_type);
 
@@ -251,7 +256,9 @@ async fn test_print(
 
     println!("\nPrinting...");
     // B21_Pro uses standard workflow (not D110MV4), just with higher DPI
-    printer.print_image_with_options(&image, options).await?;
+    // printer.print_image_with_options(&image, options).await?;
+    //
+    printer.print_test_page().await?;
 
     println!("Print complete!");
 
@@ -274,7 +281,10 @@ async fn connect_printer(
         Ok(printer)
     } else if let Some(name_filter) = bluetooth {
         info!("Connecting via Bluetooth, filter: {}", name_filter);
-        println!("Scanning for Bluetooth printer matching '{}'...", name_filter);
+        println!(
+            "Scanning for Bluetooth printer matching '{}'...",
+            name_filter
+        );
 
         let transport = BluetoothTransport::scan_and_connect(Some(&name_filter)).await?;
         let printer = Printer::connect(Box::new(transport) as Box<dyn niim_rs::Transport>).await?;
@@ -322,7 +332,10 @@ async fn main() {
             height,
             pattern,
         } => {
-            test_print(port, bluetooth, density, label_type, model, width, height, pattern).await
+            test_print(
+                port, bluetooth, density, label_type, model, width, height, pattern,
+            )
+            .await
         }
     };
 

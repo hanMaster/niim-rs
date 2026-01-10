@@ -1,6 +1,6 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
+use std::time::Duration;
+use tracing::debug;
 
 use crate::error::Result;
 use crate::packet::{Packet, PacketParser};
@@ -55,35 +55,40 @@ impl<T: Transport> PacketTransport<T> {
     }
 
     pub async fn send_raw(&mut self, data: &[u8]) -> Result<()> {
+        debug!(">>> Sending raw {} bytes: {:02x?}", data.len(), data);
         self.transport.send(data).await
     }
 
     pub async fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         let data = packet.encode();
+        debug!(">>> Sending packet: cmd={:#04x}, data_len={}, data={:02x?}",
+               packet.command, packet.data.len(), &packet.data);
         self.transport.send(&data).await
     }
 
     pub async fn send_packet_with_prefix(&mut self, packet: &Packet) -> Result<()> {
         let data = packet.encode_with_prefix(true);
+        debug!(">>> Sending packet with prefix: cmd={:#04x}, data_len={}, data={:02x?}",
+               packet.command, packet.data.len(), &packet.data);
         self.transport.send(&data).await
     }
 
     pub async fn receive_packet(&mut self, timeout: Duration) -> Result<Packet> {
         loop {
             if let Some(result) = self.parser.try_parse() {
-                return result;
+                let packet = result?;
+                debug!("<<< Received packet: cmd={:#04x}, data_len={}, data={:02x?}",
+                       packet.command, packet.data.len(), &packet.data);
+                return Ok(packet);
             }
 
             let data = self.transport.receive(timeout).await?;
+            debug!("<<< Received raw {} bytes: {:02x?}", data.len(), data);
             self.parser.feed(&data);
         }
     }
 
-    pub async fn send_and_receive(
-        &mut self,
-        packet: &Packet,
-        timeout: Duration,
-    ) -> Result<Packet> {
+    pub async fn send_and_receive(&mut self, packet: &Packet, timeout: Duration) -> Result<Packet> {
         self.send_packet(packet).await?;
         self.receive_packet(timeout).await
     }

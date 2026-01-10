@@ -229,7 +229,9 @@ impl<T: Transport> Printer<T> {
             debug!("Auto shutdown time set to {:?}", time);
             Ok(())
         } else {
-            Err(Error::Protocol("failed to set auto shutdown time".to_string()))
+            Err(Error::Protocol(
+                "failed to set auto shutdown time".to_string(),
+            ))
         }
     }
 
@@ -269,10 +271,7 @@ impl<T: Transport> Printer<T> {
                 hr.rfid_read_state = response.data.get(3).copied();
             }
             _ => {
-                warn!(
-                    "unexpected heartbeat data length: {}",
-                    response.data.len()
-                );
+                warn!("unexpected heartbeat data length: {}", response.data.len());
             }
         }
 
@@ -322,7 +321,7 @@ impl<T: Transport> Printer<T> {
         data.push(0); // padding
         data.push(0); // padding
         data.push(0); // page color
-        data.push(0); // quality
+        data.push(1); // quality
         data.push(0); // flag
 
         let packet = Packet::from_command(RequestCommand::PrintStart, data);
@@ -407,8 +406,8 @@ impl<T: Transport> Printer<T> {
     pub async fn set_page_size(&mut self, width: u16, height: u16) -> Result<()> {
         // Protocol documentation says height first, but B21_Pro seems to expect width first
         let mut data = Vec::with_capacity(4);
-        data.extend_from_slice(&width.to_be_bytes());
         data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&width.to_be_bytes());
 
         let packet = Packet::from_command(RequestCommand::SetPageSize, data);
         match self
@@ -424,7 +423,10 @@ impl<T: Transport> Printer<T> {
                 }
             }
             Err(_) => {
-                debug!("Page size set to {}x{} (no response expected)", width, height);
+                debug!(
+                    "Page size set to {}x{} (no response expected)",
+                    width, height
+                );
             }
         }
         Ok(())
@@ -432,16 +434,21 @@ impl<T: Transport> Printer<T> {
 
     /// Set page size with 13 bytes payload (for B21_Pro and similar newer models)
     /// Data: [rows(2), cols(2), copies(2), cutHeight(2), cutType(1), 0, sendAll(1), partHeight(2)]
-    pub async fn set_page_size_13b(&mut self, width: u16, height: u16, quantity: u16) -> Result<()> {
+    pub async fn set_page_size_13b(
+        &mut self,
+        width: u16,
+        height: u16,
+        quantity: u16,
+    ) -> Result<()> {
         let mut data = Vec::with_capacity(13);
         data.extend_from_slice(&height.to_be_bytes()); // rows
-        data.extend_from_slice(&width.to_be_bytes());  // cols
+        data.extend_from_slice(&width.to_be_bytes()); // cols
         data.extend_from_slice(&quantity.to_be_bytes()); // copies
-        data.extend_from_slice(&0u16.to_be_bytes());   // cut height
+        data.extend_from_slice(&0u16.to_be_bytes()); // cut height
         data.push(0); // cut type
         data.push(0); // reserved
-        data.push(1); // send all - MUST be 1 for B21_Pro to print (despite documentation showing 0)
-        data.extend_from_slice(&0u16.to_be_bytes());   // part height
+        data.push(0); // send all - MUST be 1 for B21_Pro to print (despite documentation showing 0)
+        data.extend_from_slice(&0u16.to_be_bytes()); // part height
 
         let packet = Packet::from_command(RequestCommand::SetPageSize, data);
         match self
@@ -450,15 +457,27 @@ impl<T: Transport> Printer<T> {
             .await
         {
             Ok(response) => {
-                debug!("Page size 13b response: cmd={:#04x}, data={:?}", response.command, response.data);
+                debug!(
+                    "Page size 13b response: cmd={:#04x}, data={:?}",
+                    response.command, response.data
+                );
                 if response.command == ResponseCommand::SetPageSize as u8 {
-                    debug!("Page size set to {}x{} qty={} (13b with response)", width, height, quantity);
+                    debug!(
+                        "Page size set to {}x{} qty={} (13b with response)",
+                        width, height, quantity
+                    );
                 } else {
-                    debug!("Page size 13b: unexpected response {:#04x}", response.command);
+                    debug!(
+                        "Page size 13b: unexpected response {:#04x}",
+                        response.command
+                    );
                 }
             }
             Err(_) => {
-                debug!("Page size set to {}x{} qty={} (13b no response)", width, height, quantity);
+                debug!(
+                    "Page size set to {}x{} qty={} (13b no response)",
+                    width, height, quantity
+                );
             }
         }
         Ok(())
@@ -477,7 +496,10 @@ impl<T: Transport> Printer<T> {
             .await
         {
             Ok(response) => {
-                debug!("Dummy status got response: cmd={:#04x}, data={:?}", response.command, response.data);
+                debug!(
+                    "Dummy status got response: cmd={:#04x}, data={:?}",
+                    response.command, response.data
+                );
             }
             Err(_) => {
                 debug!("Dummy status: no response (expected for B21_Pro)");
@@ -566,20 +588,12 @@ impl<T: Transport> Printer<T> {
             self.set_label_type(label_type).await?;
         }
 
-        self.print_start().await?;
+        self.print_start_9b(1).await?;
+        self.send_dummy_status().await?;
 
-        // Quantity > 1 needs special handling, skip for now as most prints are single
-        if let Some(quantity) = options.quantity {
-            if quantity > 1 {
-                // Try to set quantity but don't fail if it times out
-                if let Err(e) = self.set_quantity(quantity).await {
-                    warn!("Failed to set quantity: {}, continuing with single print", e);
-                }
-            }
-        }
-
-        self.page_start().await?;
-        self.set_page_size(image.width(), image.height()).await?;
+        // self.page_start().await?;
+        self.set_page_size_13b(image.width() - 7, image.height(), 1)
+            .await?;
 
         let packets = image.to_row_packets();
         info!("Sending {} row packets", packets.len());
@@ -588,21 +602,18 @@ impl<T: Transport> Printer<T> {
             self.transport.send_packet(packet).await?;
             // Add small delay every 10 packets to allow printer to process
             if (i + 1) % 10 == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
 
         self.page_end().await?;
 
         // Wait a bit for the printer to process
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
 
         // Try to wait for print completion, but don't fail if it times out
-        if let Err(e) = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.wait_for_print_complete(),
-        )
-        .await
+        if let Err(e) =
+            tokio::time::timeout(Duration::from_secs(30), self.wait_for_print_complete()).await
         {
             warn!("Print status polling timed out: {:?}, assuming complete", e);
         }
@@ -637,7 +648,8 @@ impl<T: Transport> Printer<T> {
         self.send_dummy_status().await?;
 
         // Use 13b page size (no pageStart in this workflow)
-        self.set_page_size_13b(image.width(), image.height(), quantity).await?;
+        self.set_page_size_13b(image.width(), image.height(), quantity)
+            .await?;
 
         let packets = image.to_row_packets();
         info!("Sending {} row packets (B21_Pro mode)", packets.len());
@@ -645,8 +657,13 @@ impl<T: Transport> Printer<T> {
         for (i, packet) in packets.iter().enumerate() {
             // Log first few packets for debugging
             if i < 3 {
-                debug!("Row packet {}: cmd={:#04x}, data_len={}, first_bytes={:02x?}",
-                    i, packet.command, packet.data.len(), &packet.data[..packet.data.len().min(16)]);
+                debug!(
+                    "Row packet {}: cmd={:#04x}, data_len={}, first_bytes={:02x?}",
+                    i,
+                    packet.command,
+                    packet.data.len(),
+                    &packet.data[..packet.data.len().min(16)]
+                );
             }
             self.transport.send_packet(packet).await?;
             // Add small delay every 10 packets to allow printer to process
@@ -660,11 +677,8 @@ impl<T: Transport> Printer<T> {
         // Wait for completion
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        if let Err(e) = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.wait_for_print_complete(),
-        )
-        .await
+        if let Err(e) =
+            tokio::time::timeout(Duration::from_secs(30), self.wait_for_print_complete()).await
         {
             warn!("Print status polling timed out: {:?}", e);
         }
