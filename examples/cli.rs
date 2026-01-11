@@ -246,9 +246,9 @@ async fn test_print(
     println!("  Density: {}", density);
     println!("  Label type: {:?}", label_type);
 
-    let image = create_test_pattern(width, height, &pattern);
+    let _image = create_test_pattern(width, height, &pattern);
 
-    let options = PrintOptions {
+    let _options = PrintOptions {
         density: Some(density),
         label_type: Some(label_type),
         quantity: Some(1),
@@ -256,7 +256,7 @@ async fn test_print(
 
     println!("\nPrinting...");
     // B21_Pro uses standard workflow (not D110MV4), just with higher DPI
-    // printer.print_image_with_options(&image, options).await?;
+    // printer.print_image_with_options(&_image, _options).await?;
     //
     printer.print_test_page().await?;
 

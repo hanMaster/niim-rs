@@ -1,5 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::command::{
@@ -43,19 +47,59 @@ pub struct PrintOptions {
 }
 
 pub struct Printer<T: Transport> {
-    transport: PacketTransport<T>,
+    transport: Arc<Mutex<PacketTransport<T>>>,
     timeout: Duration,
+    heartbeat_task: Option<JoinHandle<()>>,
+    heartbeat_cancel: Arc<AtomicBool>,
 }
 
-impl<T: Transport> Printer<T> {
+impl<T: Transport + 'static> Printer<T> {
     pub async fn connect(transport: T) -> Result<Self> {
+        let transport = Arc::new(Mutex::new(PacketTransport::new(transport)));
+        let heartbeat_cancel = Arc::new(AtomicBool::new(false));
+
         let mut printer = Self {
-            transport: PacketTransport::new(transport),
+            transport: transport.clone(),
             timeout: DEFAULT_TIMEOUT,
+            heartbeat_task: None,
+            heartbeat_cancel: heartbeat_cancel.clone(),
         };
 
         printer.send_connect().await?;
         info!("Connected to printer");
+
+        // Start background heartbeat task
+        let transport_clone = transport.clone();
+        let cancel_clone = heartbeat_cancel.clone();
+        let timeout = printer.timeout;
+
+        let heartbeat_task = tokio::spawn(async move {
+            loop {
+                // Check if we should stop
+                if cancel_clone.load(Ordering::Relaxed) {
+                    debug!("Heartbeat task stopping");
+                    break;
+                }
+
+                // Send heartbeat
+                let packet = Packet::from_command(RequestCommand::Heartbeat, vec![1]);
+                let mut transport = transport_clone.lock().await;
+                match transport.send_and_receive(&packet, timeout).await {
+                    Ok(response) => {
+                        debug!("Heartbeat sent: cmd={:#04x}", response.command);
+                    }
+                    Err(e) => {
+                        warn!("Heartbeat failed: {:?}", e);
+                    }
+                }
+                drop(transport); // Release lock before sleeping
+
+                // Wait 2 seconds or until cancelled
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        printer.heartbeat_task = Some(heartbeat_task);
 
         Ok(printer)
     }
@@ -67,9 +111,10 @@ impl<T: Transport> Printer<T> {
     async fn send_connect(&mut self) -> Result<()> {
         let packet = Packet::from_command(RequestCommand::Connect, vec![1]);
         let data = packet.encode_with_prefix(true);
-        self.transport.send_raw(&data).await?;
+        let mut transport = self.transport.lock().await;
+        transport.send_raw(&data).await?;
 
-        let response = self.transport.receive_packet(self.timeout).await?;
+        let response = transport.receive_packet(self.timeout).await?;
 
         debug!(
             "Connect response: cmd={:#04x}, data={:?}",
@@ -106,10 +151,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn get_info(&mut self, info_type: PrinterInfoType) -> Result<Vec<u8>> {
         let packet = Packet::from_command(RequestCommand::PrinterInfo, vec![info_type as u8]);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         Ok(response.data)
     }
@@ -190,10 +233,8 @@ impl<T: Transport> Printer<T> {
     pub async fn set_density(&mut self, density: u8) -> Result<()> {
         let density = density.clamp(1, 5);
         let packet = Packet::from_command(RequestCommand::SetDensity, vec![density]);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::SetDensity as u8 {
             debug!("Density set to {}", density);
@@ -205,10 +246,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn set_label_type(&mut self, label_type: LabelType) -> Result<()> {
         let packet = Packet::from_command(RequestCommand::SetLabelType, vec![label_type as u8]);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::SetLabelType as u8 {
             debug!("Label type set to {:?}", label_type);
@@ -220,10 +259,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn set_auto_shutdown(&mut self, time: AutoShutdownTime) -> Result<()> {
         let packet = Packet::from_command(RequestCommand::SetAutoShutdownTime, vec![time as u8]);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::SetAutoShutdownTime as u8 {
             debug!("Auto shutdown time set to {:?}", time);
@@ -237,10 +274,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn heartbeat(&mut self) -> Result<HeartbeatResponse> {
         let packet = Packet::from_command(RequestCommand::Heartbeat, vec![1]);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         let heartbeat_type = match response.command {
             x if x == ResponseCommand::HeartbeatBasic as u8 => HeartbeatType::Basic,
@@ -281,8 +316,8 @@ impl<T: Transport> Printer<T> {
     /// Clear the print buffer - useful to reset printer state
     pub async fn print_clear(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PrintClear);
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_millis(500))
             .await
         {
@@ -298,10 +333,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn print_start(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PrintStart);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::PrintStart as u8 {
             debug!("Print started");
@@ -325,10 +358,8 @@ impl<T: Transport> Printer<T> {
         data.push(0); // flag
 
         let packet = Packet::from_command(RequestCommand::PrintStart, data);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::PrintStart as u8 {
             debug!("Print started (9b mode)");
@@ -340,8 +371,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn print_end(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PrintEnd);
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_secs(2))
             .await
         {
@@ -363,8 +394,8 @@ impl<T: Transport> Printer<T> {
         let packet = Packet::simple(RequestCommand::PageStart);
         // Some printers don't respond to page_start, so we try with timeout
         // and continue if it fails
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_millis(500))
             .await
         {
@@ -384,8 +415,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn page_end(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PageEnd);
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_millis(500))
             .await
         {
@@ -410,8 +441,8 @@ impl<T: Transport> Printer<T> {
         data.extend_from_slice(&width.to_be_bytes());
 
         let packet = Packet::from_command(RequestCommand::SetPageSize, data);
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_millis(500))
             .await
         {
@@ -451,8 +482,8 @@ impl<T: Transport> Printer<T> {
         data.extend_from_slice(&0u16.to_be_bytes()); // part height
 
         let packet = Packet::from_command(RequestCommand::SetPageSize, data);
-        match self
-            .transport
+        let mut transport = self.transport.lock().await;
+        match transport
             .send_and_receive(&packet, Duration::from_millis(500))
             .await
         {
@@ -487,11 +518,11 @@ impl<T: Transport> Printer<T> {
     /// Used as a workaround for B21_Pro which may not respond properly on first packet after PrintStart
     pub async fn send_dummy_status(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PrintStatus);
-        self.transport.send_packet(&packet).await?;
+        let mut transport = self.transport.lock().await;
+        transport.send_packet(&packet).await?;
         debug!("Sent dummy status packet");
         // Try to receive response with short timeout to clear buffer
-        match self
-            .transport
+        match transport
             .receive_packet(Duration::from_millis(200))
             .await
         {
@@ -513,10 +544,8 @@ impl<T: Transport> Printer<T> {
         data.extend_from_slice(&quantity.to_be_bytes());
 
         let packet = Packet::from_command(RequestCommand::PrintQuantity, data);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::PrintQuantity as u8 {
             debug!("Quantity set to {}", quantity);
@@ -528,10 +557,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn get_print_status(&mut self) -> Result<PrintStatus> {
         let packet = Packet::simple(RequestCommand::PrintStatus);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::PrintStatus as u8 {
             debug!("PrintStatus raw data: {:02x?}", response.data);
@@ -598,13 +625,17 @@ impl<T: Transport> Printer<T> {
         let packets = image.to_row_packets();
         info!("Sending {} row packets", packets.len());
 
+        let mut transport = self.transport.lock().await;
         for (i, packet) in packets.iter().enumerate() {
-            self.transport.send_packet(packet).await?;
+            transport.send_packet(packet).await?;
             // Add small delay every 10 packets to allow printer to process
             if (i + 1) % 10 == 0 {
+                drop(transport); // Release lock temporarily
                 tokio::time::sleep(Duration::from_millis(10)).await;
+                transport = self.transport.lock().await; // Re-acquire lock
             }
         }
+        drop(transport); // Release lock
 
         self.page_end().await?;
 
@@ -654,6 +685,7 @@ impl<T: Transport> Printer<T> {
         let packets = image.to_row_packets();
         info!("Sending {} row packets (B21_Pro mode)", packets.len());
 
+        let mut transport = self.transport.lock().await;
         for (i, packet) in packets.iter().enumerate() {
             // Log first few packets for debugging
             if i < 3 {
@@ -665,12 +697,15 @@ impl<T: Transport> Printer<T> {
                     &packet.data[..packet.data.len().min(16)]
                 );
             }
-            self.transport.send_packet(packet).await?;
+            transport.send_packet(packet).await?;
             // Add small delay every 10 packets to allow printer to process
             if (i + 1) % 10 == 0 {
+                drop(transport); // Release lock temporarily
                 tokio::time::sleep(Duration::from_millis(5)).await;
+                transport = self.transport.lock().await; // Re-acquire lock
             }
         }
+        drop(transport); // Release lock
 
         self.page_end().await?;
 
@@ -688,7 +723,8 @@ impl<T: Transport> Printer<T> {
         // B21_Pro workaround: send heartbeat after PrintEnd
         // The printer drops the first packet after PrintEnd
         let heartbeat_packet = Packet::simple(RequestCommand::Heartbeat);
-        let _ = self.transport.send_packet(&heartbeat_packet).await;
+        let mut transport = self.transport.lock().await;
+        let _ = transport.send_packet(&heartbeat_packet).await;
 
         info!("Print complete (B21_Pro mode)");
         Ok(())
@@ -696,10 +732,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn cancel_print(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::CancelPrint);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::CancelPrint as u8 {
             info!("Print cancelled");
@@ -711,10 +745,8 @@ impl<T: Transport> Printer<T> {
 
     pub async fn print_test_page(&mut self) -> Result<()> {
         let packet = Packet::simple(RequestCommand::PrintTestPage);
-        let response = self
-            .transport
-            .send_and_receive(&packet, self.timeout)
-            .await?;
+        let mut transport = self.transport.lock().await;
+        let response = transport.send_and_receive(&packet, self.timeout).await?;
 
         if response.command == ResponseCommand::PrintTestPage as u8 {
             info!("Test page printed");
@@ -725,7 +757,17 @@ impl<T: Transport> Printer<T> {
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        self.transport.close().await
+        // Signal heartbeat task to stop
+        self.heartbeat_cancel.store(true, Ordering::Relaxed);
+
+        // Wait for heartbeat task to finish
+        if let Some(task) = self.heartbeat_task.take() {
+            let _ = task.await;
+        }
+
+        // Close the transport
+        let mut transport = self.transport.lock().await;
+        transport.close().await
     }
 }
 
