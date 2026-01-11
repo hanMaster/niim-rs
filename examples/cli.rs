@@ -256,9 +256,7 @@ async fn test_print(
 
     println!("\nPrinting...");
     // B21_Pro uses standard workflow (not D110MV4), just with higher DPI
-    // printer.print_image_with_options(&_image, _options).await?;
-    //
-    printer.print_test_page().await?;
+    printer.print_image_with_options(&_image, _options).await?;
 
     println!("Print complete!");
 

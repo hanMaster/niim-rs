@@ -522,10 +522,7 @@ impl<T: Transport + 'static> Printer<T> {
         transport.send_packet(&packet).await?;
         debug!("Sent dummy status packet");
         // Try to receive response with short timeout to clear buffer
-        match transport
-            .receive_packet(Duration::from_millis(200))
-            .await
-        {
+        match transport.receive_packet(Duration::from_millis(200)).await {
             Ok(response) => {
                 debug!(
                     "Dummy status got response: cmd={:#04x}, data={:?}",
@@ -605,7 +602,7 @@ impl<T: Transport + 'static> Printer<T> {
         options: PrintOptions,
     ) -> Result<()> {
         // Clear any previous print state
-        self.print_clear().await?;
+        // self.print_clear().await?;
 
         if let Some(density) = options.density {
             self.set_density(density).await?;
